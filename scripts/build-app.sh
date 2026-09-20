@@ -15,7 +15,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_NAME="Vibe Usage"
 BUNDLE_ID="ai.vibecafe.vibe-usage"
 EXECUTABLE="VibeUsage"
-DIST_DIR="$PROJECT_DIR/dist"
+DIST_DIR="${VIBE_USAGE_DIST_DIR:-$PROJECT_DIR/dist}"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 ZIP_PATH="$DIST_DIR/VibeUsage.zip"
 DMG_PATH="$DIST_DIR/VibeUsage.dmg"
@@ -254,6 +254,9 @@ echo "    Generated AppIcon.icns"
 
 # Codesign: sign all Sparkle internals inside-out, then framework, then app
 # Extract entitlements first to avoid --preserve-metadata timestamp errors
+# File Provider/Finder attributes copied from a downloaded Sparkle artifact are
+# rejected as resource forks by codesign. Clear them only on this new bundle.
+xattr -cr "$APP_BUNDLE"
 echo "==> Codesigning ($SIGN_IDENTITY)..."
 SPARKLE_FW="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
 SPARKLE_BINS=(

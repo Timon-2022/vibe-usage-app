@@ -20,10 +20,14 @@ struct ClaudeUsageCacheTests {
         fetchedAt: Date,
         cachedAccount: String = "acct-1",
         activeAccount: String = "acct-1",
+        activeOrganization: String = "org-1",
         fiveHourResetsAt: String = "2026-07-28T05:20:00.014602+00:00"
     ) -> [String: Any] {
         [
-            "oauthAccount": ["accountUuid": activeAccount],
+            "oauthAccount": [
+                "accountUuid": activeAccount,
+                "organizationUuid": activeOrganization,
+            ],
             "cachedUsageUtilization": [
                 "fetchedAtMs": fetchedAt.timeIntervalSince1970 * 1000,
                 "accountUuid": cachedAccount,
@@ -63,6 +67,16 @@ struct ClaudeUsageCacheTests {
         let url = try write(
             configFile(fetchedAt: now, cachedAccount: "old", activeAccount: "new")
         )
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        #expect(ClaudeUsageCache.configSnapshot(from: url, now: now) == nil)
+    }
+
+    @Test
+    func rejectsCachedAccountAfterActiveAccountIsRemoved() throws {
+        var file = configFile(fetchedAt: now)
+        file.removeValue(forKey: "oauthAccount")
+        let url = try write(file)
         defer { try? FileManager.default.removeItem(at: url) }
 
         #expect(ClaudeUsageCache.configSnapshot(from: url, now: now) == nil)
@@ -116,6 +130,8 @@ struct ClaudeUsageCacheTests {
         #expect(snapshot.fiveHour?.utilization == 9)
         #expect(snapshot.sevenDay?.utilization == 23)
         #expect(snapshot.dataAsOf == sampledAt)
+        #expect(snapshot.accountID == "desktop:org-1")
+        #expect(snapshot.accountLabel == "Claude Desktop")
         // The file carries no reset timestamps, so there is no time bar to draw.
         #expect(snapshot.fiveHour?.resetsAt == nil)
         #expect(snapshot.fiveHour?.windowDuration == nil)
@@ -158,5 +174,73 @@ struct ClaudeUsageCacheTests {
         let snapshot = try #require(ClaudeUsageCache.desktopHistorySnapshot(from: url, now: now))
         #expect(snapshot.fiveHour?.utilization == 7)
         #expect(snapshot.sevenDay?.utilization == 21)
+    }
+
+    @Test
+    func newerDesktopSampleReplacesOldCodeCacheForTheSameOrganization() throws {
+        let config = try write(configFile(fetchedAt: now.addingTimeInterval(-3600)))
+        let desktop = try write([
+            "samples": [[
+                "t": now.addingTimeInterval(-60).timeIntervalSince1970 * 1000,
+                "org": "org-1",
+                "u": ["fh": 42, "sd": 77],
+            ]],
+        ])
+        defer {
+            try? FileManager.default.removeItem(at: config)
+            try? FileManager.default.removeItem(at: desktop)
+        }
+
+        let snapshot = try #require(ClaudeUsageCache.bestSnapshot(
+            configURL: config, desktopURL: desktop, now: now
+        ))
+        #expect(snapshot.fiveHour?.utilization == 42)
+        #expect(snapshot.sevenDay?.utilization == 77)
+    }
+
+    @Test
+    func desktopSampleFromAnotherOrganizationCannotReplaceCodeCache() throws {
+        let config = try write(configFile(fetchedAt: now.addingTimeInterval(-3600)))
+        let desktop = try write([
+            "samples": [[
+                "t": now.addingTimeInterval(-60).timeIntervalSince1970 * 1000,
+                "org": "org-2",
+                "u": ["fh": 42, "sd": 77],
+            ]],
+        ])
+        defer {
+            try? FileManager.default.removeItem(at: config)
+            try? FileManager.default.removeItem(at: desktop)
+        }
+
+        let snapshot = try #require(ClaudeUsageCache.bestSnapshot(
+            configURL: config, desktopURL: desktop, now: now
+        ))
+        #expect(snapshot.fiveHour?.utilization == 14)
+        #expect(snapshot.sevenDay?.utilization == 10)
+    }
+
+    @Test
+    func desktopHistoryFindsLatestSampleForEachOrganizationWithoutMixingAccounts() throws {
+        let url = try write([
+            "samples": [
+                ["t": now.addingTimeInterval(-180).timeIntervalSince1970 * 1000,
+                 "org": "org-1", "u": ["fh": 15, "sd": 20]],
+                ["t": now.addingTimeInterval(-120).timeIntervalSince1970 * 1000,
+                 "org": "org-2", "u": ["fh": 40, "sd": 50]],
+                ["t": now.addingTimeInterval(-60).timeIntervalSince1970 * 1000,
+                 "org": "org-1", "u": ["fh": 16, "sd": 21]],
+            ],
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let first = try #require(ClaudeUsageCache.desktopHistorySnapshot(
+            from: url, expectedOrganization: "org-1", now: now
+        ))
+        let second = try #require(ClaudeUsageCache.desktopHistorySnapshot(
+            from: url, expectedOrganization: "org-2", now: now
+        ))
+        #expect(first.fiveHour?.utilization == 16)
+        #expect(second.fiveHour?.utilization == 40)
     }
 }

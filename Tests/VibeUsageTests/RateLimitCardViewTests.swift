@@ -87,7 +87,7 @@ struct RateLimitCardViewTests {
     }
 
     @Test
-    func commandCodeIsVisibleAndOwnsSecondFullWidthRowWhenAvailable() {
+    func commandCodeRemainsVisibleWithCodexAndClaude() {
         let visible = RateLimitCardView.visibleProviders(
             codex: snapshot(provider: .codex, status: .ok),
             claude: snapshot(provider: .claudeCode, status: .ok),
@@ -135,5 +135,60 @@ struct RateLimitCardViewTests {
         )
 
         #expect(visible == [.commandCode])
+    }
+
+    @Test
+    func desktopStaysInTopRowWhenCodeHasDataButDesktopDoesNot() {
+        let desktop = ProviderRateLimit(
+            provider: .claudeCode,
+            accountID: "desktop:organization-1",
+            accountLabel: "Claude Desktop",
+            status: .noData
+        )
+        let code = ProviderRateLimit(
+            provider: .claudeCode,
+            accountID: "code-account-2",
+            accountLabel: "Claude Code",
+            status: .ok
+        )
+
+        #expect(RateLimitCardView.primaryClaudeSnapshot(in: [code, desktop]).id == desktop.id)
+    }
+
+    @Test
+    func twoClaudeAccountsAndCommandCodeFillTwoRows() {
+        let codex = snapshot(provider: .codex, status: .ok)
+        let desktop = ProviderRateLimit(provider: .claudeCode, accountID: "desktop:org", status: .ok)
+        let code = ProviderRateLimit(provider: .claudeCode, accountID: "code:other", status: .noData)
+        let commandCode = snapshot(provider: .commandCode, status: .ok)
+
+        let rows = RateLimitCardView.cardRows(
+            codex: codex,
+            claude: desktop,
+            otherClaudeAccounts: [code],
+            commandCode: commandCode
+        )
+
+        #expect(rows.map { $0.map(\.id) } == [
+            [codex.id, desktop.id],
+            [code.id, commandCode.id]
+        ])
+    }
+
+    @Test
+    func finalCardSpansOneRowWhenOnlyThreeCardsExist() {
+        let codex = snapshot(provider: .codex, status: .ok)
+        let desktop = ProviderRateLimit(provider: .claudeCode, accountID: "desktop:org", status: .ok)
+        let commandCode = snapshot(provider: .commandCode, status: .ok)
+
+        let rows = RateLimitCardView.cardRows(
+            codex: codex,
+            claude: desktop,
+            otherClaudeAccounts: [],
+            commandCode: commandCode
+        )
+
+        #expect(rows.map(\.count) == [2, 1])
+        #expect(rows[1][0].id == commandCode.id)
     }
 }

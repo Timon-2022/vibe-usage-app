@@ -247,6 +247,252 @@ struct RateLimitCoordinatorTests {
         #expect(appState.rateLimits.first { $0.provider == .claudeCode } == cached)
     }
 
+    @Test @MainActor
+    func newerClaudeDesktopCacheReplacesPreviouslyDisplayedSnapshot() async {
+        let appState = AppState()
+        appState.claudeRateLimitEnabled = true
+        let old = claudeSnapshot(
+            utilization: 10,
+            dataAsOf: Date(timeIntervalSince1970: 100)
+        )
+        let newer = claudeSnapshot(
+            utilization: 42,
+            dataAsOf: Date(timeIntervalSince1970: 200)
+        )
+        appState.rateLimits = [old]
+        let coordinator = RateLimitCoordinator(
+            appState: appState,
+            fetchClaudeLive: { throw ClaudeUsageProbe.ProbeError.limitsNotApplicable },
+            loadClaudeCache: { newer }
+        )
+
+        await coordinator.refreshClaude()
+
+        #expect(appState.rateLimits.first { $0.provider == .claudeCode } == newer)
+    }
+
+    @Test @MainActor
+    func separateClaudeProfilesKeepSeparateCardsAndLiveUpdates() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClaudeProfileTest-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date()
+        let config: [String: Any] = [
+            "oauthAccount": [
+                "accountUuid": "second-account",
+                "organizationUuid": "second-organization",
+                "emailAddress": "second@example.com",
+            ],
+            "cachedUsageUtilization": [
+                "fetchedAtMs": now.timeIntervalSince1970 * 1000,
+                "accountUuid": "second-account",
+                "utilization": [
+                    "five_hour": ["utilization": 25],
+                    "seven_day": ["utilization": 30],
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: config).write(
+            to: directory.appendingPathComponent(".claude.json")
+        )
+
+        let appState = AppState()
+        appState.claudeRateLimitEnabled = true
+        var primary = claudeSnapshot(utilization: 10, dataAsOf: now)
+        primary.accountID = "first-account"
+        primary.accountLabel = "first@example.com"
+        let coordinator = RateLimitCoordinator(
+            appState: appState,
+            fetchClaudeLive: { throw ClaudeUsageProbe.ProbeError.limitsNotApplicable },
+            fetchExtraClaudeLive: { _ in
+                self.claudeSnapshot(utilization: 42, dataAsOf: now.addingTimeInterval(1))
+            },
+            extraClaudeConfigDirectory: { directory.path },
+            primaryClaudeAccount: {
+                ClaudeUsageCache.AccountInfo(
+                    id: "first-account",
+                    label: "first@example.com",
+                    organizationID: "first-organization"
+                )
+            },
+            loadClaudeCache: { primary }
+        )
+
+        await coordinator.refreshClaude()
+
+        let claudeCards = appState.rateLimits.filter { $0.provider == .claudeCode }
+        #expect(claudeCards.count == 2)
+        #expect(claudeCards.first { $0.accountID == "first-account" }?.fiveHour?.utilization == 10)
+        #expect(claudeCards.first { $0.accountID == "second-account" }?.fiveHour?.utilization == 42)
+        #expect(claudeCards.first { $0.accountID == "second-account" }?.accountLabel == "second@example.com")
+    }
+
+    @Test @MainActor
+    func switchingPrimaryClaudeAccountRemovesItsPreviousCard() async {
+        @MainActor final class Selection {
+            var id = "first-account"
+        }
+        let appState = AppState()
+        appState.claudeRateLimitEnabled = true
+        let selection = Selection()
+        let coordinator = RateLimitCoordinator(
+            appState: appState,
+            fetchClaudeLive: { throw ClaudeUsageProbe.ProbeError.limitsNotApplicable },
+            primaryClaudeAccount: {
+                ClaudeUsageCache.AccountInfo(
+                    id: selection.id,
+                    label: selection.id,
+                    organizationID: selection.id
+                )
+            },
+            loadClaudeCache: {
+                ProviderRateLimit(
+                    provider: .claudeCode,
+                    accountID: selection.id,
+                    accountLabel: selection.id,
+                    fiveHour: RateLimitWindow(utilization: 20),
+                    status: .ok,
+                    dataAsOf: Date()
+                )
+            }
+        )
+
+        await coordinator.refreshClaude()
+        selection.id = "second-account"
+        await coordinator.refreshClaude()
+
+        let ids = appState.rateLimits.filter { $0.provider == .claudeCode }
+            .compactMap(\.accountID)
+        #expect(ids == ["second-account"])
+    }
+
+    @Test @MainActor
+    func desktopQuotaRefreshIsIndependentOfClaudeCodeLogin() async {
+        @MainActor final class DesktopSample {
+            var fiveHour = 31.0
+            var sevenDay = 77.0
+            var sampledAt = Date(timeIntervalSince1970: 100)
+            var codeProbeCalls = 0
+        }
+        let sample = DesktopSample()
+        let appState = AppState()
+        appState.claudeRateLimitEnabled = true
+        let coordinator = RateLimitCoordinator(
+            appState: appState,
+            fetchClaudeLive: {
+                sample.codeProbeCalls += 1
+                throw ClaudeUsageProbe.ProbeError.limitsNotApplicable
+            },
+            desktopHistoryAvailable: { true },
+            loadClaudeDesktop: {
+                ProviderRateLimit(
+                    provider: .claudeCode,
+                    accountID: "desktop:organization-1",
+                    accountLabel: "Claude Desktop",
+                    fiveHour: RateLimitWindow(utilization: sample.fiveHour),
+                    sevenDay: RateLimitWindow(utilization: sample.sevenDay),
+                    status: .ok,
+                    dataAsOf: sample.sampledAt
+                )
+            }
+        )
+
+        await coordinator.refreshClaude()
+        sample.fiveHour = 50
+        sample.sevenDay = 79
+        sample.sampledAt = Date(timeIntervalSince1970: 200)
+        await coordinator.refreshClaude()
+
+        let desktop = appState.rateLimits.first { $0.accountID == "desktop:organization-1" }
+        let code = appState.rateLimits.first { $0.accountLabel == "Claude Code" }
+        #expect(desktop?.fiveHour?.utilization == 50)
+        #expect(desktop?.sevenDay?.utilization == 79)
+        #expect(code?.status == .noData)
+        #expect(sample.codeProbeCalls == 2)
+        #expect(appState.rateLimits.filter { $0.provider == .claudeCode }.count == 2)
+    }
+
+    @Test @MainActor
+    func desktopAndDifferentClaudeCodeSubscriptionStaySeparate() async {
+        let appState = AppState()
+        appState.claudeRateLimitEnabled = true
+        let coordinator = RateLimitCoordinator(
+            appState: appState,
+            fetchClaudeLive: {
+                ProviderRateLimit(
+                    provider: .claudeCode,
+                    accountID: "code-account-2",
+                    fiveHour: RateLimitWindow(utilization: 12),
+                    sevenDay: RateLimitWindow(utilization: 34),
+                    status: .ok,
+                    dataAsOf: Date()
+                )
+            },
+            desktopHistoryAvailable: { true },
+            loadClaudeDesktop: {
+                ProviderRateLimit(
+                    provider: .claudeCode,
+                    accountID: "desktop:organization-1",
+                    accountLabel: "Claude Desktop",
+                    fiveHour: RateLimitWindow(utilization: 50),
+                    sevenDay: RateLimitWindow(utilization: 79),
+                    status: .ok,
+                    dataAsOf: Date()
+                )
+            }
+        )
+
+        await coordinator.refreshClaude()
+
+        let cards = appState.rateLimits.filter { $0.provider == .claudeCode }
+        #expect(cards.count == 2)
+        #expect(cards.first { $0.accountID == "desktop:organization-1" }?.sevenDay?.utilization == 79)
+        #expect(cards.first { $0.accountID == "code-account-2" }?.sevenDay?.utilization == 34)
+        #expect(cards.first { $0.accountID == "code-account-2" }?.accountLabel == "Claude Code")
+    }
+
+    @Test @MainActor
+    func desktopAndCodeCardsAppearBeforeCodeProbeFinishes() async {
+        @MainActor final class ProbeGate {
+            var continuation: CheckedContinuation<ProviderRateLimit, Error>?
+        }
+        let gate = ProbeGate()
+        let appState = AppState()
+        appState.claudeRateLimitEnabled = true
+        let coordinator = RateLimitCoordinator(
+            appState: appState,
+            fetchClaudeLive: {
+                try await withCheckedThrowingContinuation { gate.continuation = $0 }
+            },
+            desktopHistoryAvailable: { true },
+            loadClaudeDesktop: {
+                ProviderRateLimit(
+                    provider: .claudeCode,
+                    accountID: "desktop:organization-1",
+                    accountLabel: "Claude Desktop",
+                    fiveHour: RateLimitWindow(utilization: 54),
+                    status: .ok,
+                    dataAsOf: Date()
+                )
+            }
+        )
+        coordinator.seedPlaceholders()
+        let refresh = Task { await coordinator.refreshClaude() }
+        for _ in 0..<100 where gate.continuation == nil {
+            await Task.yield()
+        }
+
+        let cards = appState.rateLimits.filter { $0.provider == .claudeCode }
+        #expect(cards.count == 2)
+        #expect(cards.first { $0.accountLabel == "Claude Desktop" }?.fiveHour?.utilization == 54)
+        #expect(cards.first { $0.accountLabel == "Claude Code" }?.status == .noData)
+        #expect(cards.allSatisfy { $0.accountID != nil })
+
+        gate.continuation?.resume(throwing: ClaudeUsageProbe.ProbeError.limitsNotApplicable)
+        await refresh.value
+    }
+
     /// If a Claude executable exists but the live probe fails and no cache can
     /// paint, surface the retryable card instead of collapsing it as no data.
     @Test @MainActor

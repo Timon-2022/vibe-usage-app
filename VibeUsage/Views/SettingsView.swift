@@ -13,6 +13,9 @@ struct SettingsView: View {
     @State private var relinkError: String?
     @State private var relinkTask: Task<Void, Never>?
     @State private var codexExtraHome = ""
+    @State private var extraClaudeConfigDirectory = ""
+    @State private var extraClaudeProfileMessage: String?
+    @State private var extraClaudeProfileError: String?
     @State private var isSavingCodexHome = false
     @State private var codexHomeMessage: String?
     @State private var codexHomeError: String?
@@ -215,17 +218,43 @@ struct SettingsView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("显示 Claude 订阅配额")
-                        // Only worth explaining when the numbers come from the
-                        // Claude Code copy bundled inside Claude Desktop, which
-                        // the user never installed themselves.
-                        if appState.claudeUsesDesktopBundledCLI {
-                            Text("数据来源：Claude Desktop")
+                        if appState.claudeUsesDesktopHistory {
+                            Text("分别显示 Claude Desktop 与 Claude Code；Desktop 读取本机用量历史")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
                 .tint(.green)
+
+                if !appState.claudeUsesDesktopHistory {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("第二个 Claude 账号")
+                            .font(.caption)
+                        TextField("Claude Code 配置目录", text: $extraClaudeConfigDirectory)
+                            .textFieldStyle(.roundedBorder)
+                        HStack {
+                            Button("选择文件夹…") { chooseExtraClaudeProfile() }
+                            Spacer()
+                            Button("保存") {
+                                Task { await saveExtraClaudeProfile() }
+                            }
+                        }
+                        Text("需为第二个账号使用独立的 CLAUDE_CONFIG_DIR；应用只保存目录路径，登录凭证由 Claude Code 管理。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let extraClaudeProfileMessage {
+                            Text(extraClaudeProfileMessage)
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        }
+                        if let extraClaudeProfileError {
+                            Text(extraClaudeProfileError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
 
                 Toggle("显示 CommandCode 订阅配额", isOn: Binding(
                     get: { appState.commandCodeRateLimitEnabled },
@@ -321,6 +350,7 @@ struct SettingsView: View {
     // MARK: - Private
 
     private func loadSettings() {
+        extraClaudeConfigDirectory = appState.extraClaudeConfigDirectory
         if let config = ConfigManager.load() {
             codexExtraHome = config.codexExtraHome ?? ""
             if let key = config.apiKey {
@@ -338,6 +368,42 @@ struct SettingsView: View {
         }
 
         autoStartEnabled = SMAppService.mainApp.status == .enabled
+    }
+
+    private func chooseExtraClaudeProfile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择"
+        panel.message = "请选择第二个 Claude Code 账号的配置目录"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        extraClaudeConfigDirectory = url.path
+        extraClaudeProfileError = nil
+    }
+
+    private func saveExtraClaudeProfile() async {
+        extraClaudeProfileMessage = nil
+        extraClaudeProfileError = nil
+        let path = extraClaudeConfigDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !path.isEmpty {
+            let directory = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+                .standardizedFileURL
+            let config = directory.appendingPathComponent(".claude.json")
+            guard let account = ClaudeUsageCache.accountInfo(from: config) else {
+                extraClaudeProfileError = "该目录没有可识别的 Claude Code 账号"
+                return
+            }
+            guard account.id != ClaudeUsageCache.accountInfo(
+                from: ClaudeUsageCache.configFileURL
+            )?.id else {
+                extraClaudeProfileError = "该目录与当前 Claude 账号相同"
+                return
+            }
+            extraClaudeConfigDirectory = directory.path
+        }
+        await appState.setExtraClaudeConfigDirectory(extraClaudeConfigDirectory)
+        extraClaudeProfileMessage = path.isEmpty ? "已移除第二个账号目录" : "已保存并刷新额度"
     }
 
     private func chooseCodexHome() {

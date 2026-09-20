@@ -1,15 +1,16 @@
 import SwiftUI
 import AppKit
 
-/// Subscription quota cards for Codex, Claude, and CommandCode. The 520px
-/// popover keeps Codex + Claude in the first row; CommandCode spans both grid
-/// columns on the second row when all three are visible.
+/// Subscription quota cards in a two-column grid. When both Claude Desktop
+/// and Claude Code are present, CommandCode shares the second row with Code.
 struct RateLimitCardView: View {
     @Environment(AppState.self) private var appState
 
     var body: some View {
         let codex = snapshot(for: .codex)
-        let claude = snapshot(for: .claudeCode)
+        let claudeAccounts = appState.rateLimits.filter { $0.provider == .claudeCode }
+        let claude = Self.primaryClaudeSnapshot(in: claudeAccounts)
+        let otherClaudeAccounts = claudeAccounts.filter { $0.id != claude.id }
         let commandCode = snapshot(for: .commandCode)
         let visibleProviders = Self.visibleProviders(
             codex: codex,
@@ -22,46 +23,30 @@ struct RateLimitCardView: View {
             claudeRefreshing: appState.isClaudeRateLimitRefreshing,
             commandCodeRefreshing: appState.isCommandCodeRateLimitRefreshing
         )
-        let showCodex = visibleProviders.contains(.codex)
-        let showClaude = visibleProviders.contains(.claudeCode)
-        let showCommandCode = visibleProviders.contains(.commandCode)
+        let rows = Self.cardRows(
+            codex: visibleProviders.contains(.codex) ? codex : nil,
+            claude: visibleProviders.contains(.claudeCode) ? claude : nil,
+            otherClaudeAccounts: visibleProviders.contains(.claudeCode) ? otherClaudeAccounts : [],
+            commandCode: visibleProviders.contains(.commandCode) ? commandCode : nil
+        )
 
-        if showCodex && showClaude {
-            // Grid keeps both row cells the same height by default — needed
-            // for visual symmetry when one provider has more rows than the
-            // other (e.g. free Codex with only 7d, vs Claude Pro with 5h+7d).
+        if !rows.isEmpty {
+            // Grid equalizes the heights of cells in each row. Earlier rows
+            // stay above later ones so a quota tooltip can extend downward.
             Grid(alignment: .topLeading, horizontalSpacing: 8, verticalSpacing: 0) {
-                GridRow {
-                    ProviderCard(snapshot: codex)
-                    ProviderCard(snapshot: claude)
-                }
-                if showCommandCode {
+                ForEach(rows.indices, id: \.self) { index in
                     GridRow {
-                        ProviderCard(snapshot: commandCode)
-                            .gridCellColumns(2)
+                        if rows[index].count == 2 {
+                            ProviderCard(snapshot: rows[index][0])
+                            ProviderCard(snapshot: rows[index][1])
+                        } else {
+                            ProviderCard(snapshot: rows[index][0])
+                                .gridCellColumns(2)
+                        }
                     }
+                    .zIndex(Double(rows.count - index))
                 }
             }
-        } else if showCodex || showClaude {
-            Grid(alignment: .topLeading, horizontalSpacing: 8, verticalSpacing: 0) {
-                GridRow {
-                    if showCodex {
-                        ProviderCard(snapshot: codex)
-                            .gridCellColumns(2)
-                    } else {
-                        ProviderCard(snapshot: claude)
-                            .gridCellColumns(2)
-                    }
-                }
-                if showCommandCode {
-                    GridRow {
-                        ProviderCard(snapshot: commandCode)
-                            .gridCellColumns(2)
-                    }
-                }
-            }
-        } else if showCommandCode {
-            ProviderCard(snapshot: commandCode)
         } else if appState.codexRateLimitEnabled
                     || appState.claudeRateLimitEnabled
                     || appState.commandCodeRateLimitEnabled {
@@ -74,6 +59,31 @@ struct RateLimitCardView: View {
     private func snapshot(for provider: ProviderRateLimit.Provider) -> ProviderRateLimit {
         appState.rateLimits.first(where: { $0.provider == provider })
             ?? ProviderRateLimit(provider: provider, status: .noData)
+    }
+
+    static func primaryClaudeSnapshot(in accounts: [ProviderRateLimit]) -> ProviderRateLimit {
+        accounts.first(where: { $0.accountID?.hasPrefix("desktop:") == true })
+            ?? accounts.first(where: { $0.status == .ok })
+            ?? accounts.first
+            ?? ProviderRateLimit(provider: .claudeCode, status: .noData)
+    }
+
+    static func cardRows(
+        codex: ProviderRateLimit?,
+        claude: ProviderRateLimit?,
+        otherClaudeAccounts: [ProviderRateLimit],
+        commandCode: ProviderRateLimit?
+    ) -> [[ProviderRateLimit]] {
+        var cards: [ProviderRateLimit] = []
+        if let codex { cards.append(codex) }
+        if let claude {
+            cards.append(claude)
+            cards.append(contentsOf: otherClaudeAccounts)
+        }
+        if let commandCode { cards.append(commandCode) }
+        return stride(from: 0, to: cards.count, by: 2).map { start in
+            Array(cards[start..<min(start + 2, cards.count)])
+        }
     }
 
     /// Keep every enabled provider visible once at least one provider has a
@@ -158,6 +168,14 @@ private struct ProviderCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            if snapshot.provider == .claudeCode, let accountLabel = snapshot.accountLabel {
+                Text(accountLabel)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color(white: 0.55))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(accountLabel)
+            }
             content
                 .zIndex(1)
             if snapshot.status == .ok {

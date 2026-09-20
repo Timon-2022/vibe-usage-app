@@ -53,7 +53,9 @@ struct ClaudeUsageProbeLiveTests {
     func readsWhateverCachesExistOnThisMachine() throws {
         let config = ClaudeUsageCache.configSnapshot()
         let desktop = ClaudeUsageCache.desktopHistorySnapshot()
+        let selected = ClaudeUsageCache.bestSnapshot()
         print("[live] ~/.claude.json -> \(config.map { "5h=\($0.fiveHour?.utilization ?? -1) asOf=\($0.dataAsOf?.description ?? "?")" } ?? "none")")
         print("[live] plan-usage-history -> \(desktop.map { "5h=\($0.fiveHour?.utilization ?? -1) asOf=\($0.dataAsOf?.description ?? "?")" } ?? "none")")
+        print("[live] selected -> \(selected.map { "5h=\($0.fiveHour?.utilization ?? -1) 7d=\($0.sevenDay?.utilization ?? -1) asOf=\($0.dataAsOf?.description ?? "?")" } ?? "none")")
     }
 }

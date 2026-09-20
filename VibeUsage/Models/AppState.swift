@@ -178,6 +178,15 @@ final class AppState {
     var claudeRateLimitEnabled: Bool = true {
         didSet { UserDefaults.standard.set(claudeRateLimitEnabled, forKey: "claudeRateLimitEnabled") }
     }
+    /// Optional second Claude Code profile. Only the directory path is stored;
+    /// Claude Code itself continues to own the account credentials.
+    var extraClaudeConfigDirectory: String = UserDefaults.standard.string(
+        forKey: "extraClaudeConfigDirectory"
+    ) ?? "" {
+        didSet {
+            UserDefaults.standard.set(extraClaudeConfigDirectory, forKey: "extraClaudeConfigDirectory")
+        }
+    }
 
     /// Whether to show the CommandCode rolling subscription quota card. This
     /// is enabled by default; missing credentials simply produce a quiet
@@ -253,7 +262,9 @@ final class AppState {
         self.codexRateLimitEnabled = UserDefaults.standard.object(forKey: "codexRateLimitEnabled") as? Bool ?? legacyRateLimitEnabled ?? true
         self.claudeRateLimitEnabled = Self.resolveClaudeRateLimitPreference()
         self.commandCodeRateLimitEnabled = UserDefaults.standard.object(forKey: "commandCodeRateLimitEnabled") as? Bool ?? true
-        self.claudeUsesDesktopBundledCLI = ClaudeUsageProbe.primarySourceKind() == .desktop
+        self.claudeUsesDesktopHistory = FileManager.default.fileExists(
+            atPath: ClaudeUsageCache.desktopHistoryFileURL.path
+        )
 
         // Hand back the `statusLine.command` edit the pre-probe releases made.
         LegacyStatuslineRetirement.run()
@@ -412,6 +423,16 @@ final class AppState {
         }
     }
 
+    func setExtraClaudeConfigDirectory(_ path: String) async {
+        let normalized = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard extraClaudeConfigDirectory != normalized else { return }
+        extraClaudeConfigDirectory = normalized
+        rateLimits.removeAll { $0.provider == .claudeCode && $0.accountID != nil }
+        if claudeRateLimitEnabled {
+            await rateLimitCoordinator?.refreshClaude()
+        }
+    }
+
     /// Toggle CommandCode quota monitoring. The probe is read-only and keeps
     /// the API key in memory for the request only; disabling cancels any
     /// in-flight request and removes the card snapshot.
@@ -487,15 +508,9 @@ final class AppState {
         rateLimitCoordinator?.panelVisibilityChanged(visible: visible)
     }
 
-    /// True when Claude quota is read through the copy of Claude Code that
-    /// Claude Desktop bundles, i.e. this machine has Desktop but no CLI of its
-    /// own. Settings calls that out, because it is the one case where the data
-    /// comes from somewhere the user did not install directly. With a CLI
-    /// present there is nothing to explain, so the note stays hidden.
-    ///
-    /// Resolved once at launch: it depends only on which binaries exist on
-    /// disk, and re-scanning on every Settings redraw would buy nothing.
-    private(set) var claudeUsesDesktopBundledCLI = false
+    /// Desktop history belongs to Desktop's logged-in account, which may be
+    /// different from the account used by Claude Code.
+    private(set) var claudeUsesDesktopHistory = false
 
     // MARK: - Private
 
@@ -504,7 +519,13 @@ final class AppState {
     }
 
     private func startRateLimitCoordinator() {
-        let coord = RateLimitCoordinator(appState: self)
+        let coord = RateLimitCoordinator(
+            appState: self,
+            desktopHistoryAvailable: {
+                FileManager.default.fileExists(atPath: ClaudeUsageCache.desktopHistoryFileURL.path)
+            },
+            extraClaudeConfigDirectory: { [weak self] in self?.extraClaudeConfigDirectory ?? "" }
+        )
         coord.seedPlaceholders()
         self.rateLimitCoordinator = coord
         // Preserve panel state even when the coordinator is created lazily

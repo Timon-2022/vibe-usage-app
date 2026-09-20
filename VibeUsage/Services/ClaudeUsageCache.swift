@@ -10,6 +10,25 @@ import Foundation
 /// card from the cold-open path, and to keep *something* on screen when the
 /// probe cannot run (no binary, offline, logged out).
 enum ClaudeUsageCache {
+    struct AccountInfo: Equatable {
+        let id: String
+        let label: String?
+        let organizationID: String?
+    }
+
+    static func accountInfo(from url: URL) -> AccountInfo? {
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let account = root["oauthAccount"] as? [String: Any],
+              let id = account["accountUuid"] as? String, !id.isEmpty
+        else { return nil }
+        return AccountInfo(
+            id: id,
+            label: (account["emailAddress"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? "账号 \(id.suffix(6))",
+            organizationID: account["organizationUuid"] as? String
+        )
+    }
 
     // MARK: - Layer 1: ~/.claude.json (written by Claude Code itself)
 
@@ -47,8 +66,7 @@ enum ClaudeUsageCache {
         // account switch Claude Code leaves the previous account's numbers in
         // place until its next fetch — showing those would be plainly wrong.
         if let cachedAccount = cached["accountUuid"] as? String,
-           let activeAccount = (root["oauthAccount"] as? [String: Any])?["accountUuid"] as? String,
-           cachedAccount != activeAccount {
+           cachedAccount != (root["oauthAccount"] as? [String: Any])?["accountUuid"] as? String {
             return nil
         }
 
@@ -65,8 +83,13 @@ enum ClaudeUsageCache {
         let sonnet = window(utilization["seven_day_sonnet"], duration: ClaudeUsageProbe.sevenDayDuration, now: now)
         guard fiveHour != nil || sevenDay != nil else { return nil }
 
+        let account = root["oauthAccount"] as? [String: Any]
+        let accountID = account?["accountUuid"] as? String
         return ProviderRateLimit(
             provider: .claudeCode,
+            accountID: accountID,
+            accountLabel: (account?["emailAddress"] as? String)
+                ?? accountID.map { "账号 \($0.suffix(6))" },
             fiveHour: fiveHour,
             sevenDay: sevenDay,
             sevenDayOpus: opus,
@@ -112,7 +135,8 @@ enum ClaudeUsageCache {
     // MARK: - Layer 3: Claude Desktop's own usage history
 
     /// Claude Desktop samples its usage poll into `plan-usage-history.json`
-    /// (30-day ring, appended at most every 4.5 minutes). Last-resort only, for
+    /// (30-day ring, appended at most every 4.5 minutes). This is the source
+    /// for the Desktop account, independent of Claude Code's login. It has
     /// two reasons found by reading the app bundle:
     ///
     /// 1. **No `resets_at`.** The schema is `{t, org, u:{fh, sd, …}}` — just
@@ -127,12 +151,15 @@ enum ClaudeUsageCache {
     /// belong to a window that has since rolled over, so it is dropped.
     static func desktopHistorySnapshot(
         from url: URL = desktopHistoryFileURL,
+        expectedOrganization: String? = nil,
         now: Date = Date()
     ) -> ProviderRateLimit? {
         guard let data = try? Data(contentsOf: url),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let samples = root["samples"] as? [[String: Any]],
-              let latest = samples.last,
+              let latest = samples.reversed().first(where: {
+                  expectedOrganization == nil || $0["org"] as? String == expectedOrganization
+              }),
               let sampledAtMs = ClaudeUsageProbe.number(latest["t"])
         else { return nil }
 
@@ -153,9 +180,12 @@ enum ClaudeUsageCache {
         let fiveHour = window("fh", maxAge: ClaudeUsageProbe.fiveHourDuration)
         let sevenDay = window("sd", maxAge: ClaudeUsageProbe.sevenDayDuration)
         guard fiveHour != nil || sevenDay != nil else { return nil }
+        let organization = latest["org"] as? String
 
         return ProviderRateLimit(
             provider: .claudeCode,
+            accountID: "desktop:\(organization ?? "unknown")",
+            accountLabel: "Claude Desktop",
             fiveHour: fiveHour,
             sevenDay: sevenDay,
             sevenDayOpus: window("so", maxAge: ClaudeUsageProbe.sevenDayDuration),
@@ -173,10 +203,46 @@ enum ClaudeUsageCache {
 
     // MARK: - Combined
 
-    /// Best available on-disk snapshot: the config cache when it has usable
-    /// windows, else Desktop's history. Ordered by information content — only
-    /// the former carries reset times.
-    static func bestSnapshot(now: Date = Date()) -> ProviderRateLimit? {
-        configSnapshot(now: now) ?? desktopHistorySnapshot(now: now)
+    /// Choose the newest sample for the same organization. A stale Code cache
+    /// can retain a 7d window for days while Desktop continues polling; the
+    /// newer percentage is more useful than an expired reset timestamp.
+    static func bestSnapshot(
+        configURL: URL = configFileURL,
+        desktopURL: URL = desktopHistoryFileURL,
+        allowDesktop: Bool = true,
+        now: Date = Date()
+    ) -> ProviderRateLimit? {
+        let code = configSnapshot(from: configURL, now: now)
+        let config = (try? Data(contentsOf: configURL))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let activeOrganization = (config?["oauthAccount"] as? [String: Any])?["organizationUuid"] as? String
+        // If a Code account exists but has no organization identifier, the
+        // Desktop sample cannot be proven to belong to it.
+        let desktop: ProviderRateLimit?
+        if !allowDesktop || (config?["oauthAccount"] != nil && activeOrganization == nil) {
+            desktop = nil
+        } else {
+            var candidate = desktopHistorySnapshot(
+                from: desktopURL,
+                expectedOrganization: activeOrganization,
+                now: now
+            )
+            if candidate != nil {
+                let account = config?["oauthAccount"] as? [String: Any]
+                let accountID = account?["accountUuid"] as? String
+                candidate?.accountID = accountID
+                candidate?.accountLabel = (account?["emailAddress"] as? String)
+                    ?? accountID.map { "账号 \($0.suffix(6))" }
+            }
+            desktop = candidate
+        }
+        switch (code, desktop) {
+        case let (code?, desktop?):
+            return (desktop.dataAsOf ?? .distantPast) > (code.dataAsOf ?? .distantPast)
+                ? desktop : code
+        case let (code?, nil): return code
+        case let (nil, desktop?): return desktop
+        case (nil, nil): return nil
+        }
     }
 }

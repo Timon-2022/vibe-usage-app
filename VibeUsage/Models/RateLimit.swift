@@ -49,8 +49,12 @@ struct ProviderRateLimit: Equatable, Identifiable {
         case error(String)
     }
 
-    var id: String { provider.rawValue }
+    var id: String { accountID.map { "\(provider.rawValue):\($0)" } ?? provider.rawValue }
     var provider: Provider
+    /// Claude account UUID; nil for providers without multiple-account support.
+    var accountID: String?
+    /// Local display label only. Never sent to the Vibe Usage service.
+    var accountLabel: String?
     var fiveHour: RateLimitWindow?
     var sevenDay: RateLimitWindow?
     var sevenDayOpus: RateLimitWindow?     // Claude Max plan only

@@ -2,20 +2,16 @@ import Foundation
 
 /// Refreshes rate-limit snapshots on demand and pushes results into AppState.
 ///
-/// Codex and Claude paint an on-disk snapshot instantly, then replace it with
-/// a live reading. CommandCode has no local quota cache, so it goes straight
-/// to its read-only live endpoint.
+/// Codex paints an on-disk snapshot before its live request. Claude Desktop's
+/// history is read directly for its account; machines without Desktop history
+/// retain the Claude Code cache/probe path. CommandCode uses its live endpoint.
 ///
 /// Codex is network-first: `CodexUsageAPI` reads the zero-quota usage endpoint
 /// with the CLI's own OAuth token (a plain-file read — no prompts), falling
 /// back to the session-JSONL scan when offline or logged out.
 ///
-/// Claude paints from `ClaudeUsageCache` (Claude Code's own `~/.claude.json`
-/// cache, else Claude Desktop's usage history) and then runs
-/// `ClaudeUsageProbe`, which delegates the actual fetch to a Claude Code binary
-/// over the stdio control protocol. That replaced the statusline capture hook,
-/// which could never work for Claude Desktop users — Desktop hosts sessions
-/// through the SDK and never renders a statusline.
+/// Desktop and Claude Code can be logged into different subscriptions. Their
+/// snapshots must never replace one another by provider name alone.
 ///
 /// Nothing is uploaded to the Vibe Usage backend. There is no background
 /// timer — refreshes are driven by popover-open (debounced) and user-initiated
@@ -31,12 +27,19 @@ final class RateLimitCoordinator {
     private var codexRefreshID: UUID?
     private var claudeRefreshTask: Task<Void, Never>?
     private var claudeRefreshID: UUID?
+    private var primaryClaudeAccountID: String?
+    private var codeAlongsideDesktopAccountID: String?
     private var commandCodeRefreshTask: Task<Void, Never>?
     private var commandCodeRefreshID: UUID?
     private let fetchCodexLive: @MainActor () async throws -> ProviderRateLimit
     private let loadCodexCache: @MainActor () async -> ProviderRateLimit?
     private let readCodexFallback: @MainActor () async -> ProviderRateLimit
     private let fetchClaudeLive: @MainActor () async throws -> ProviderRateLimit
+    private let desktopHistoryAvailable: @MainActor () -> Bool
+    private let loadClaudeDesktop: @MainActor () async -> ProviderRateLimit?
+    private let fetchExtraClaudeLive: @MainActor (URL) async throws -> ProviderRateLimit
+    private let extraClaudeConfigDirectory: @MainActor () -> String
+    private let primaryClaudeAccount: @MainActor () -> ClaudeUsageCache.AccountInfo?
     private let loadClaudeCache: @MainActor () async -> ProviderRateLimit?
     private let fetchCommandCodeLive: @MainActor () async throws -> ProviderRateLimit
 
@@ -52,7 +55,23 @@ final class RateLimitCoordinator {
             await RateLimitCoordinator.readCodexSessionFiles()
         },
         fetchClaudeLive: @escaping @MainActor () async throws -> ProviderRateLimit = {
-            try await ClaudeUsageProbe.fetch()
+            var snapshot = try await ClaudeUsageProbe.fetch()
+            if let account = ClaudeUsageCache.accountInfo(from: ClaudeUsageCache.configFileURL) {
+                snapshot.accountID = account.id
+                snapshot.accountLabel = account.label
+            }
+            return snapshot
+        },
+        desktopHistoryAvailable: @escaping @MainActor () -> Bool = { false },
+        loadClaudeDesktop: @escaping @MainActor () async -> ProviderRateLimit? = {
+            ClaudeUsageCache.desktopHistorySnapshot()
+        },
+        fetchExtraClaudeLive: @escaping @MainActor (URL) async throws -> ProviderRateLimit = {
+            try await ClaudeUsageProbe.fetch(configDirectory: $0)
+        },
+        extraClaudeConfigDirectory: @escaping @MainActor () -> String = { "" },
+        primaryClaudeAccount: @escaping @MainActor () -> ClaudeUsageCache.AccountInfo? = {
+            ClaudeUsageCache.accountInfo(from: ClaudeUsageCache.configFileURL)
         },
         loadClaudeCache: @escaping @MainActor () async -> ProviderRateLimit? = {
             await RateLimitCoordinator.loadClaudeDiskSnapshot()
@@ -66,6 +85,11 @@ final class RateLimitCoordinator {
         self.loadCodexCache = loadCodexCache
         self.readCodexFallback = readCodexFallback
         self.fetchClaudeLive = fetchClaudeLive
+        self.desktopHistoryAvailable = desktopHistoryAvailable
+        self.loadClaudeDesktop = loadClaudeDesktop
+        self.fetchExtraClaudeLive = fetchExtraClaudeLive
+        self.extraClaudeConfigDirectory = extraClaudeConfigDirectory
+        self.primaryClaudeAccount = primaryClaudeAccount
         self.loadClaudeCache = loadClaudeCache
         self.fetchCommandCodeLive = fetchCommandCodeLive
     }
@@ -199,16 +223,28 @@ final class RateLimitCoordinator {
     private func performClaudeRefresh() async {
         guard let appState, appState.claudeRateLimitEnabled else { return }
         debugLog("[rate-limit] refreshClaude() entered")
+        if desktopHistoryAvailable() {
+            await refreshPrimaryClaudeDesktop()
+            guard !Task.isCancelled else { return }
+            await refreshCodeAlongsideDesktop()
+            lastClaudeFetchAt = Date()
+            return
+        }
+        let primaryAccount = primaryClaudeAccount()
+        if let oldID = primaryClaudeAccountID, oldID != primaryAccount?.id {
+            appState.rateLimits.removeAll {
+                $0.provider == .claudeCode && $0.accountID == oldID
+            }
+        }
+        primaryClaudeAccountID = primaryAccount?.id
 
-        // Instant paint from disk, for the same reason Codex does it: the live
-        // reading costs a ~2.5s subprocess round trip, and an empty card for
-        // that long reads as "broken". Skipped once real data is on screen.
-        if currentSnapshot(.claudeCode)?.status != .ok,
-           let cached = await loadClaudeCache(),
+        // Re-read the on-disk snapshot on every refresh. Claude Desktop can
+        // keep sampling while the live Code probe is logged out, so a previous
+        // `.ok` card must not suppress newer Desktop data indefinitely.
+        if let cached = await loadClaudeCache(),
            !Task.isCancelled,
-           appState.claudeRateLimitEnabled,
-           currentSnapshot(.claudeCode)?.status != .ok {
-            upsert(cached)
+           appState.claudeRateLimitEnabled {
+            upsertIfNewer(cached)
         }
 
         do {
@@ -228,24 +264,171 @@ final class RateLimitCoordinator {
                 // context. Never erase a known-good card with a weaker
                 // `.noData` answer from the later live leg.
                 debugLog("[rate-limit] claude plan limits not applicable for this account")
-                if currentSnapshot(.claudeCode)?.status != .ok {
-                    upsert(ProviderRateLimit(provider: .claudeCode, status: .noData, fetchedAt: Date()))
+                if primaryClaudeSnapshot()?.status != .ok {
+                    upsert(ProviderRateLimit(
+                        provider: .claudeCode,
+                        accountID: primaryAccount?.id,
+                        accountLabel: primaryAccount?.label,
+                        status: .noData,
+                        fetchedAt: Date()
+                    ))
                 }
             } else {
                 // No binary, offline, or the binary's own usage fetch failed.
                 // Keep whatever cache painted; with no cache, absence stays
                 // quiet while a concrete failure remains retryable.
                 debugLog("[rate-limit] claude probe failed (\(error)) — keeping cached snapshot")
-                if currentSnapshot(.claudeCode)?.status != .ok {
+                if primaryClaudeSnapshot()?.status != .ok {
                     let status: ProviderRateLimit.Status = failure == .absent
                         ? .noData
                         : .retryableError
-                    upsert(ProviderRateLimit(provider: .claudeCode, status: status, fetchedAt: Date()))
+                    upsert(ProviderRateLimit(
+                        provider: .claudeCode,
+                        accountID: primaryAccount?.id,
+                        accountLabel: primaryAccount?.label,
+                        status: status,
+                        fetchedAt: Date()
+                    ))
                 }
             }
         }
         guard !Task.isCancelled else { return }
+        await refreshExtraClaudeAccount()
         lastClaudeFetchAt = Date()
+    }
+
+    private func refreshPrimaryClaudeDesktop() async {
+        guard let appState, appState.claudeRateLimitEnabled else { return }
+        let snapshot = await loadClaudeDesktop()
+        guard !Task.isCancelled, appState.claudeRateLimitEnabled else { return }
+        if let oldID = primaryClaudeAccountID, oldID != snapshot?.accountID {
+            appState.rateLimits.removeAll {
+                $0.provider == .claudeCode && $0.accountID == oldID
+            }
+        }
+        primaryClaudeAccountID = snapshot?.accountID ?? "desktop:unknown"
+        if let snapshot {
+            upsertIfNewer(snapshot)
+        } else {
+            appState.rateLimits.removeAll {
+                $0.provider == .claudeCode && $0.accountID == primaryClaudeAccountID
+            }
+            upsert(ProviderRateLimit(
+                provider: .claudeCode,
+                accountID: primaryClaudeAccountID,
+                accountLabel: "Claude Desktop",
+                status: .noData,
+                fetchedAt: Date()
+            ))
+        }
+    }
+
+    /// The Desktop card has its own source and identity. Claude Code may be
+    /// logged out today and use a different subscription tomorrow; it gets a
+    /// separate card and never borrows Desktop's cache.
+    private func refreshCodeAlongsideDesktop() async {
+        guard let appState, appState.claudeRateLimitEnabled else { return }
+        let account = primaryClaudeAccount()
+        let accountID = account?.id ?? "code:pending"
+        if let oldID = codeAlongsideDesktopAccountID, oldID != accountID {
+            appState.rateLimits.removeAll {
+                $0.provider == .claudeCode && $0.accountID == oldID
+            }
+        }
+        codeAlongsideDesktopAccountID = accountID
+        if !appState.rateLimits.contains(where: {
+            $0.provider == .claudeCode && $0.accountID == accountID
+        }) {
+            upsert(ProviderRateLimit(
+                provider: .claudeCode,
+                accountID: accountID,
+                accountLabel: "Claude Code",
+                status: .noData
+            ))
+        }
+
+        do {
+            var live = try await fetchClaudeLive()
+            guard !Task.isCancelled, appState.claudeRateLimitEnabled else { return }
+            let liveID = live.accountID ?? accountID
+            if liveID != accountID {
+                appState.rateLimits.removeAll {
+                    $0.provider == .claudeCode && $0.accountID == accountID
+                }
+            }
+            codeAlongsideDesktopAccountID = liveID
+            live.accountID = liveID
+            live.accountLabel = "Claude Code"
+            upsert(live)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, appState.claudeRateLimitEnabled else { return }
+            let failure = Self.classify(error)
+            if failure == .notApplicable || failure == .absent
+                || appState.rateLimits.first(where: {
+                    $0.provider == .claudeCode && $0.accountID == accountID
+                })?.status != .ok {
+                upsert(ProviderRateLimit(
+                    provider: .claudeCode,
+                    accountID: accountID,
+                    accountLabel: "Claude Code",
+                    status: failure == .notApplicable || failure == .absent
+                        ? .noData : .retryableError,
+                    fetchedAt: Date()
+                ))
+            }
+        }
+    }
+
+    /// An additional Claude Code profile owns its own credentials and cache.
+    /// The account UUID identifies the card; the path itself is never shown as
+    /// identity and no quota from one profile may overwrite the other.
+    private func refreshExtraClaudeAccount() async {
+        guard let appState, appState.claudeRateLimitEnabled else { return }
+        let configuredPath = extraClaudeConfigDirectory()
+        guard !configuredPath.isEmpty else { return }
+        let directory = URL(fileURLWithPath: (configuredPath as NSString).expandingTildeInPath)
+            .standardizedFileURL
+        let configURL = directory.appendingPathComponent(".claude.json")
+        guard configURL != ClaudeUsageCache.configFileURL.standardizedFileURL,
+              let account = ClaudeUsageCache.accountInfo(from: configURL),
+              account.id != primaryClaudeAccount()?.id
+        else { return }
+
+        let sharesOrganization = account.organizationID != nil
+            && account.organizationID == primaryClaudeAccount()?.organizationID
+        if let cached = ClaudeUsageCache.bestSnapshot(
+            configURL: configURL,
+            allowDesktop: !sharesOrganization
+        ),
+           !Task.isCancelled,
+           appState.claudeRateLimitEnabled {
+            upsertIfNewer(cached)
+        }
+        do {
+            var live = try await fetchExtraClaudeLive(directory)
+            guard !Task.isCancelled, appState.claudeRateLimitEnabled,
+                  ClaudeUsageCache.accountInfo(from: configURL)?.id == account.id else { return }
+            live.accountID = account.id
+            live.accountLabel = account.label
+            upsert(live)
+        } catch {
+            debugLog("[rate-limit] extra Claude profile probe failed (\(error)) — keeping cached snapshot")
+            if !Task.isCancelled,
+               appState.claudeRateLimitEnabled,
+               appState.rateLimits.first(where: { $0.id == "Claude Code:\(account.id)" })?.status != .ok {
+                let status: ProviderRateLimit.Status = Self.classify(error) == .notApplicable
+                    ? .noData : .retryableError
+                upsert(ProviderRateLimit(
+                    provider: .claudeCode,
+                    accountID: account.id,
+                    accountLabel: account.label,
+                    status: status,
+                    fetchedAt: Date()
+                ))
+            }
+        }
     }
 
     /// Refresh Claude only if the last read was over `maxAge` seconds ago.
@@ -439,7 +622,15 @@ final class RateLimitCoordinator {
 
     private nonisolated static func loadClaudeDiskSnapshot() async -> ProviderRateLimit? {
         let task = Task.detached(priority: .userInitiated) {
-            ClaudeUsageCache.bestSnapshot()
+            let primary = ClaudeUsageCache.accountInfo(from: ClaudeUsageCache.configFileURL)
+            let extraPath = UserDefaults.standard.string(forKey: "extraClaudeConfigDirectory") ?? ""
+            let extraConfig = URL(fileURLWithPath: (extraPath as NSString).expandingTildeInPath)
+                .appendingPathComponent(".claude.json")
+            let extra = extraPath.isEmpty ? nil : ClaudeUsageCache.accountInfo(from: extraConfig)
+            let sharesOrganization = primary?.organizationID != nil
+                && primary?.organizationID == extra?.organizationID
+                && primary?.id != extra?.id
+            return ClaudeUsageCache.bestSnapshot(allowDesktop: !sharesOrganization)
         }
         return await withTaskCancellationHandler {
             await task.value
@@ -450,6 +641,14 @@ final class RateLimitCoordinator {
 
     private func currentSnapshot(_ provider: ProviderRateLimit.Provider) -> ProviderRateLimit? {
         appState?.rateLimits.first { $0.provider == provider }
+    }
+
+    private func primaryClaudeSnapshot() -> ProviderRateLimit? {
+        appState?.rateLimits.first {
+            $0.provider == .claudeCode && $0.accountID == primaryClaudeAccountID
+        } ?? appState?.rateLimits.first {
+            $0.provider == .claudeCode && $0.accountID == nil
+        }
     }
 
     /// Provider adapters expose a shared semantic contract. Unknown injected
@@ -464,7 +663,10 @@ final class RateLimitCoordinator {
     /// jump backwards from a recent live cache to an older session event.
     @discardableResult
     private func upsertIfNewer(_ candidate: ProviderRateLimit) -> Bool {
-        guard Self.isNewerSnapshot(candidate, than: currentSnapshot(candidate.provider)) else {
+        guard Self.isNewerSnapshot(
+            candidate,
+            than: appState?.rateLimits.first(where: { $0.id == candidate.id })
+        ) else {
             return false
         }
         upsert(candidate)
@@ -491,7 +693,10 @@ final class RateLimitCoordinator {
     private func upsert(_ snapshot: ProviderRateLimit) {
         guard let appState else { return }
         var current = appState.rateLimits
-        if let i = current.firstIndex(where: { $0.provider == snapshot.provider }) {
+        if snapshot.provider == .claudeCode, snapshot.accountID != nil {
+            current.removeAll { $0.provider == .claudeCode && $0.accountID == nil }
+        }
+        if let i = current.firstIndex(where: { $0.id == snapshot.id }) {
             current[i] = snapshot
         } else {
             current.append(snapshot)

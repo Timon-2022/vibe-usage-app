@@ -71,8 +71,13 @@ enum ClaudeUsageProbe {
     /// Try each discovered binary in order until one answers. Runs entirely off
     /// the main actor; honors task cancellation (panel closed mid-probe) by
     /// terminating the child process.
-    static func fetch(now: Date = Date()) async throws -> ProviderRateLimit {
-        try await fetch(candidates: discoverBinaries(), now: now, timeout: timeout)
+    static func fetch(now: Date = Date(), configDirectory: URL? = nil) async throws -> ProviderRateLimit {
+        try await fetch(
+            candidates: discoverBinaries(),
+            now: now,
+            timeout: timeout,
+            configDirectory: configDirectory
+        )
     }
 
     /// Injectable entry point for lifecycle tests. `timeout` is an overall
@@ -80,7 +85,8 @@ enum ClaudeUsageProbe {
     static func fetch(
         candidates: [Binary],
         now: Date = Date(),
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        configDirectory: URL? = nil
     ) async throws -> ProviderRateLimit {
         guard !candidates.isEmpty else { throw ProbeError.noBinary }
 
@@ -96,7 +102,8 @@ enum ClaudeUsageProbe {
             do {
                 let raw = try await run(
                     candidate: candidate,
-                    timeout: min(candidateTimeout, remaining)
+                    timeout: min(candidateTimeout, remaining),
+                    configDirectory: configDirectory
                 )
                 guard let payload = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
                     throw ProbeError.noResponse
@@ -288,12 +295,12 @@ enum ClaudeUsageProbe {
         "--settings", nonessentialTrafficOverrideSettings,
     ]
 
-    private static func run(candidate: Binary, timeout: TimeInterval) async throws -> Data {
+    private static func run(candidate: Binary, timeout: TimeInterval, configDirectory: URL?) async throws -> Data {
         let process = Process()
         process.executableURL = candidate.url
         process.arguments = processArguments
         process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-        process.environment = childEnvironment()
+        process.environment = childEnvironment(configDirectory: configDirectory)
 
         let stdin = Pipe()
         let stdout = Pipe()
@@ -450,7 +457,7 @@ enum ClaudeUsageProbe {
     ///
     /// `CLAUDE_CONFIG_DIR` is deliberately preserved: users who relocate
     /// `~/.claude` need the probe to read the same profile they use.
-    private static func childEnvironment() -> [String: String] {
+    private static func childEnvironment(configDirectory: URL?) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         for key in [
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
@@ -461,6 +468,9 @@ enum ClaudeUsageProbe {
             "CLAUDE_PID",
         ] {
             env.removeValue(forKey: key)
+        }
+        if let configDirectory {
+            env["CLAUDE_CONFIG_DIR"] = configDirectory.path
         }
         // A GUI app launched from Finder gets a minimal PATH; the binary itself
         // is self-contained but may shell out for git metadata.
