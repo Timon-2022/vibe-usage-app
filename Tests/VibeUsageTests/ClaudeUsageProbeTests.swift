@@ -19,7 +19,7 @@ struct ClaudeUsageProbeTests {
             "--output-format", "stream-json",
             "--input-format", "stream-json",
             "--verbose",
-            "--settings", ClaudeNonessentialTraffic.probeSettings,
+            "--settings", ClaudeUsageProbe.probeSettings,
         ])
         #expect(!ClaudeUsageProbe.processArguments.contains("--bare"))
     }
@@ -33,12 +33,22 @@ struct ClaudeUsageProbeTests {
     func probeClearsTheMasterSwitchAndPassesTheSeparateSwitches() throws {
         let arguments = ClaudeUsageProbe.processArguments
         let index = try #require(arguments.firstIndex(of: "--settings"))
-        #expect(arguments[index + 1] == ClaudeNonessentialTraffic.probeSettings)
+        #expect(arguments[index + 1] == ClaudeUsageProbe.probeSettings)
 
         let env = ClaudeUsageProbe.childEnvironment(base: [
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "DISABLE_TELEMETRY": "",
             "CLAUDE_CONFIG_DIR": "/tmp/claude-profile",
+            "CLAUDE_CODE_OAUTH_TOKEN": "oauth-tok-keep",
+            "HTTP_PROXY": "http://127.0.0.1:17891",
+            "HTTPS_PROXY": "http://127.0.0.1:17891",
+            "ANTHROPIC_AUTH_TOKEN": "gateway-tok",
+            "ANTHROPIC_API_KEY": "sk-ant-api",
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+            "ANTHROPIC_CUSTOM_HEADERS": "x-test: 1",
+            "CLAUDE_CODE_USE_BEDROCK": "1",
+            "CLAUDE_CODE_USE_VERTEX": "1",
+            "CLAUDE_CODE_USE_FOUNDRY": "1",
             "CLAUDECODE": "1",
             "CLAUDE_CODE_ENTRYPOINT": "cli",
             "CLAUDE_CODE_SESSION_ID": "s",
@@ -50,13 +60,34 @@ struct ClaudeUsageProbeTests {
         for (key, value) in ClaudeNonessentialTraffic.quietEnvironment where !value.isEmpty {
             #expect(env[key] == value, "\(key)")
         }
+        for key in ClaudeUsageProbe.subscriptionAuthOverrideKeys {
+            #expect(env[key] == nil, "\(key)")
+        }
         #expect(env["CLAUDE_CONFIG_DIR"] == "/tmp/claude-profile")
+        #expect(env["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-tok-keep")
+        #expect(env["HTTP_PROXY"] == "http://127.0.0.1:17891")
+        #expect(env["HTTPS_PROXY"] == "http://127.0.0.1:17891")
         // Session markers go: they would make the probe a nested session.
         for marker in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
                        "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_PID"] {
             #expect(env[marker] == nil)
         }
         #expect(env["PATH"]?.hasPrefix("/custom/bin:") == true)
+    }
+
+    @Test
+    func probeSettingsIncludesQuietEnvironmentAndClearsAuthOverrides() throws {
+        let object = try #require(try JSONSerialization.jsonObject(
+            with: Data(ClaudeUsageProbe.probeSettings.utf8)) as? [String: Any])
+        let env = try #require(object["env"] as? [String: String])
+        for (key, value) in ClaudeNonessentialTraffic.quietEnvironment {
+            #expect(env[key] == value, "\(key)")
+        }
+        for key in ClaudeUsageProbe.subscriptionAuthOverrideKeys {
+            #expect(env[key] == "", "\(key)")
+        }
+        #expect(env["CLAUDE_CODE_OAUTH_TOKEN"] == nil)
+        #expect(env["CLAUDE_CONFIG_DIR"] == nil)
     }
 
     /// Issue #57: without `skip_behaviors`, Claude Code scans the last seven

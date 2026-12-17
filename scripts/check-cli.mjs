@@ -4,7 +4,7 @@
 // pre-publish integration and the explicitly bundled external-test variant.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -69,8 +69,11 @@ export function verifyPackage(packageRoot, specifier = releasePackage()) {
     const quota = invoke(['quota', 'fetch', ...products.flatMap(id => ['--product', id]), '--json']);
     assert.equal(quota.schemaVersion, 1, 'Unsupported quota fetch schema');
     assert.deepEqual(quota.products.map(product => product.id), products);
+    const hasAntigravityDesktop = process.platform === 'darwin'
+      && existsSync('/Applications/Antigravity.app/Contents/Resources/bin/language_server');
     assert.deepEqual(quota.products.map(product => product.status),
-      ['missing_credentials', 'missing_credentials', 'no_data', 'missing_credentials', 'missing_credentials']);
+      ['missing_credentials', 'missing_credentials', 'no_data', 'missing_credentials',
+        hasAntigravityDesktop ? 'no_data' : 'missing_credentials']);
     for (const product of quota.products) {
       assert.deepEqual(product.meters, []);
       assert.ok(Number.isFinite(Date.parse(product.fetchedAt)), 'Missing quota timestamp');

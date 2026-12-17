@@ -509,15 +509,41 @@ enum ClaudeUsageProbe {
     /// Claude Code releases. Keep the process arguments testable so a future
     /// CLI flag change cannot silently turn every probe into `.noResponse`.
     ///
-    /// `--settings` is process-local, in-memory JSON
-    /// (`ClaudeNonessentialTraffic.probeSettings`): the nonessential-traffic
-    /// master switch cleared — with it on, Claude Code blocks the usage read
-    /// itself — and every separate off switch on, so every feature with a
-    /// switch of its own stays off (what remains is listed on
-    /// `ClaudeNonessentialTraffic`). Claude Code
-    /// re-applies `env` from the user's settings files after spawn; flag
-    /// settings outrank them. The probe never writes those files, and never
-    /// passes `--bare` (it skips the keychain the binary needs to fetch usage).
+    /// `--settings` is process-local, in-memory JSON (`probeSettings`): the
+    /// nonessential-traffic master switch cleared — with it on, Claude Code
+    /// blocks the usage read itself — every separate off switch on, and any
+    /// API-key / proxy-gateway / cloud-provider auth override cleared so
+    /// gateway settings in `~/.claude/settings.json` cannot mask the user's
+    /// Claude Code subscription. Claude Code re-applies `env` from the user's
+    /// settings files after spawn; flag settings outrank them. The probe never
+    /// writes those files, and never passes `--bare` (it skips the keychain the
+    /// binary needs to fetch usage).
+    static let subscriptionAuthOverrideKeys = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ]
+
+    /// Process-local `--settings` JSON for the probe: all nonessential-traffic
+    /// switches from `ClaudeNonessentialTraffic.quietEnvironment`, plus empty
+    /// strings for `subscriptionAuthOverrideKeys` so gateway/API-key entries in
+    /// `~/.claude/settings.json` cannot deflect Claude Code away from its own
+    /// Keychain OAuth login. `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CONFIG_DIR`
+    /// stay untouched.
+    static let probeSettings: String = {
+        var env = ClaudeNonessentialTraffic.quietEnvironment
+        for key in subscriptionAuthOverrideKeys {
+            env[key] = ""
+        }
+        let data = try? JSONSerialization.data(
+            withJSONObject: ["env": env], options: [.sortedKeys])
+        return data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    }()
+
     static let processArguments = [
         "--print",
         "--safe-mode",
@@ -528,7 +554,7 @@ enum ClaudeUsageProbe {
         "--output-format", "stream-json",
         "--input-format", "stream-json",
         "--verbose",
-        "--settings", ClaudeNonessentialTraffic.probeSettings,
+        "--settings", probeSettings,
     ]
 
     /// Body of the `get_usage` control request. `skip_behaviors` is
@@ -820,6 +846,9 @@ enum ClaudeUsageProbe {
             } else {
                 env[key] = value
             }
+        }
+        for key in subscriptionAuthOverrideKeys {
+            env.removeValue(forKey: key)
         }
         // A GUI app launched from Finder gets a minimal PATH; the binary itself
         // is self-contained but may shell out for git metadata.

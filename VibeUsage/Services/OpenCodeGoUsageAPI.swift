@@ -81,17 +81,19 @@ enum OpenCodeGoUsageAPI {
 
     /// What the usage request needs: a bearer token and, for an OpenCode
     /// account login, the workspace it chose.
-    struct Credential: Equatable {
+    struct Credential: Equatable, Sendable {
         var token: String
         var workspaceID: String?
     }
 
     /// One store's answer for one integration.
-    enum Lookup: Equatable {
+    enum Lookup: Equatable, Sendable {
         case found(Credential)
         case expired
         case missing
     }
+
+    typealias Sender = @Sendable (Credential) async throws -> (Data, Int)
 
     static let goIntegrationID = "opencode-go"
     static let openCodeIntegrationID = "opencode"
@@ -121,6 +123,20 @@ enum OpenCodeGoUsageAPI {
         dataHome.appendingPathComponent("opencode.db")
     }
 
+    /// Magpie stores configured provider keys under `$XDG_CONFIG_HOME/magpie/providers.json`,
+    /// else `~/.config/magpie/providers.json`.
+    static func magpieProvidersFileURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        if let xdg = environment["XDG_CONFIG_HOME"], !xdg.isEmpty {
+            return URL(fileURLWithPath: xdg, isDirectory: true)
+                .appendingPathComponent("magpie", isDirectory: true)
+                .appendingPathComponent("providers.json")
+        }
+        return home.appendingPathComponent(".config/magpie/providers.json")
+    }
+
     /// Every store, in the order the CLI's adapter tries them: the 2.x
     /// credential table (`opencode-go`, then `opencode`), then 1.x `auth.json`
     /// (`opencode-go`, then `opencode`) — the file only when the table holds
@@ -137,6 +153,90 @@ enum OpenCodeGoUsageAPI {
             for case let .found(credential) in file { return .found(credential) }
         }
         return table.lookups.contains(.expired) ? .expired : .missing
+    }
+
+    /// Collects every distinct candidate credential across OpenCode's native
+    /// stores (`opencode.db`, then `auth.json` if not superseded by 2.x) and,
+    /// as a fallback when native credentials are missing or stale, Magpie's
+    /// `providers.json` `opencode-go` entry.
+    static func loadCandidates(
+        dataHome: URL = OpenCodeGoUsageAPI.dataHome,
+        magpieProvidersURL: URL? = OpenCodeGoUsageAPI.magpieProvidersFileURL(),
+        now: Date = Date()
+    ) -> (credentials: [Credential], hasExpired: Bool) {
+        var credentials: [Credential] = []
+        func appendUnique(_ credential: Credential) {
+            if !credentials.contains(credential) {
+                credentials.append(credential)
+            }
+        }
+
+        let table = loadCredentialTable(databaseURL: dataHome.appendingPathComponent("opencode.db"), now: now)
+        for case let .found(credential) in table.lookups {
+            appendUnique(credential)
+        }
+        if !table.authoritative {
+            let file = loadAuthFile(authFileURL: dataHome.appendingPathComponent("auth.json"), now: now)
+            for case let .found(credential) in file {
+                appendUnique(credential)
+            }
+        }
+        if let magpieProvidersURL {
+            for credential in loadMagpieProvidersFile(magpieProvidersURL) {
+                appendUnique(credential)
+            }
+        }
+        return (credentials, table.lookups.contains(.expired))
+    }
+
+    private static func loadMagpieProvidersFile(_ url: URL) -> [Credential] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return parseMagpieProvidersFile(data)
+    }
+
+    /// Extracts active `opencode-go` keys from Magpie's `providers.json` (either
+    /// a top-level array or `{"providers": [...]}`). Only the `opencode-go`
+    /// entry is inspected; sibling providers are never read.
+    static func parseMagpieProvidersFile(_ data: Data) -> [Credential] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        let entries: [[String: Any]]
+        if let array = root as? [[String: Any]] {
+            entries = array
+        } else if let object = root as? [String: Any],
+                  let array = object["providers"] as? [[String: Any]] {
+            entries = array
+        } else {
+            return []
+        }
+
+        var credentials: [Credential] = []
+        func appendToken(_ raw: Any?) {
+            guard let text = raw as? String, let token = normalizedKey(text) else { return }
+            let candidate = Credential(token: token, workspaceID: nil)
+            if !credentials.contains(candidate) {
+                credentials.append(candidate)
+            }
+        }
+
+        for entry in entries {
+            guard entry["id"] as? String == goIntegrationID else { continue }
+            if entry["off"] as? Bool == true || entry["disabled"] as? Bool == true { continue }
+
+            appendToken(entry["key"])
+            if let keys = entry["keys"] as? [Any] {
+                for item in keys {
+                    if let keyString = item as? String {
+                        appendToken(keyString)
+                    } else if let keyDict = item as? [String: Any] {
+                        if keyDict["off"] as? Bool == true || keyDict["disabled"] as? Bool == true {
+                            continue
+                        }
+                        appendToken(keyDict["key"])
+                    }
+                }
+            }
+        }
+        return credentials
     }
 
     private static func loadAuthFile(authFileURL: URL, now: Date) -> [Lookup] {
@@ -289,32 +389,76 @@ enum OpenCodeGoUsageAPI {
     static let usageURL = URL(string: "https://opencode.ai/zen/go/v1/usage")!
 
     static func fetch(now: Date = Date()) async throws -> ProviderRateLimit {
-        var credential: Credential
-        switch loadCredential(now: now) {
-        case let .found(found): credential = found
-        case .expired: throw FetchError.signInExpired
-        case .missing: throw FetchError.notLoggedIn
+        try await fetch(
+            now: now,
+            dataHome: OpenCodeGoUsageAPI.dataHome,
+            magpieProvidersURL: OpenCodeGoUsageAPI.magpieProvidersFileURL(),
+            sender: send
+        )
+    }
+
+    static func fetch(
+        now: Date = Date(),
+        dataHome: URL,
+        magpieProvidersURL: URL?,
+        sender: Sender
+    ) async throws -> ProviderRateLimit {
+        let initial = loadCandidates(
+            dataHome: dataHome,
+            magpieProvidersURL: magpieProvidersURL,
+            now: now
+        )
+        guard !initial.credentials.isEmpty else {
+            throw initial.hasExpired ? FetchError.signInExpired : FetchError.notLoggedIn
         }
 
-        var (data, status) = try await send(credential)
+        var tried: [Credential] = []
+        var sawUnauthorized = false
+        var sawNotSubscribed = false
+
+        func attempt(_ candidates: [Credential]) async throws -> ProviderRateLimit? {
+            for credential in candidates where !tried.contains(credential) {
+                tried.append(credential)
+                let (data, status) = try await sender(credential)
+                switch status {
+                case 200:
+                    guard let snapshot = parseUsageResponse(data, now: now) else {
+                        throw FetchError.unparseable
+                    }
+                    try Task.checkCancellation()
+                    return snapshot
+                case 401:
+                    sawUnauthorized = true
+                case 403:
+                    sawNotSubscribed = true
+                default:
+                    throw FetchError.badResponse(status)
+                }
+            }
+            return nil
+        }
+
+        if let snapshot = try await attempt(initial.credentials) {
+            return snapshot
+        }
 
         // OpenCode can rotate the key or renew its sign-in at any time; a 401
-        // usually means our copy is stale rather than that the plan lapsed.
-        // Re-read the stores once and retry — the app never rewrites
-        // OpenCode's credential.
-        if status == 401, case let .found(fresh) = loadCredential(now: Date()), fresh != credential {
-            credential = fresh
-            (data, status) = try await send(fresh)
+        // may mean our copy is stale rather than that the plan lapsed.
+        // Re-read the stores once and try any newly discovered credentials.
+        if sawUnauthorized {
+            let refreshed = loadCandidates(
+                dataHome: dataHome,
+                magpieProvidersURL: magpieProvidersURL,
+                now: Date()
+            )
+            if let snapshot = try await attempt(refreshed.credentials) {
+                return snapshot
+            }
         }
-        if status == 401 { throw FetchError.unauthorized }
-        if status == 403 { throw FetchError.notSubscribed }
-        guard status == 200 else { throw FetchError.badResponse(status) }
 
-        guard let snapshot = parseUsageResponse(data, now: now) else {
-            throw FetchError.unparseable
-        }
-        try Task.checkCancellation()
-        return snapshot
+        if sawNotSubscribed { throw FetchError.notSubscribed }
+        if sawUnauthorized { throw FetchError.unauthorized }
+        throw FetchError.notLoggedIn
     }
 
     /// The request for one credential: the bearer token, and the workspace an

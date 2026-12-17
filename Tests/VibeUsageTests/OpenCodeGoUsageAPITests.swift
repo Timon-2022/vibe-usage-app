@@ -412,4 +412,152 @@ extension OpenCodeGoUsageAPITests {
         try Data(#"{"opencode":{"type":"api","key":"sk-auth-file"}}"#.utf8).write(to: root.appendingPathComponent("auth.json"))
         #expect(lookup(root) == key("sk-auth-file"))
     }
+
+    // MARK: - Magpie providers fallback
+
+    @Test
+    func resolvesMagpieProvidersFileLikeXDGConfig() {
+        let home = URL(fileURLWithPath: "/Users/example", isDirectory: true)
+        #expect(OpenCodeGoUsageAPI.magpieProvidersFileURL(environment: [:], home: home).path == "/Users/example/.config/magpie/providers.json")
+        #expect(OpenCodeGoUsageAPI.magpieProvidersFileURL(environment: ["XDG_CONFIG_HOME": "/tmp/cfg"], home: home).path == "/tmp/cfg/magpie/providers.json")
+        #expect(OpenCodeGoUsageAPI.magpieProvidersFileURL(environment: ["XDG_CONFIG_HOME": ""], home: home).path == "/Users/example/.config/magpie/providers.json")
+    }
+
+    @Test
+    func parsesMagpieProvidersArrayAndObjectAndIgnoresDisabledOrOtherEntries() {
+        let arrayJSON = Data("""
+        [
+          { "id": "claude", "key": "sk-ant-ignored" },
+          { "id": "opencode-go", "off": true, "key": "oc-off-provider" },
+          {
+            "id": "opencode-go",
+            "key": "  oc-primary  ",
+            "keys": [
+              { "key": "oc-primary" },
+              { "key": "oc-disabled-item", "disabled": true },
+              { "key": "oc-off-item", "off": true },
+              { "key": "oc-secondary" },
+              "oc-string-key"
+            ]
+          }
+        ]
+        """.utf8)
+        #expect(OpenCodeGoUsageAPI.parseMagpieProvidersFile(arrayJSON) == [
+            .init(token: "oc-primary", workspaceID: nil),
+            .init(token: "oc-secondary", workspaceID: nil),
+            .init(token: "oc-string-key", workspaceID: nil),
+        ])
+
+        let objectJSON = Data("""
+        {
+          "providers": [
+            { "id": "opencode-go", "disabled": true, "key": "oc-disabled" },
+            { "id": "opencode-go", "keys": [{ "key": "oc-from-object" }] }
+          ]
+        }
+        """.utf8)
+        #expect(OpenCodeGoUsageAPI.parseMagpieProvidersFile(objectJSON) == [
+            .init(token: "oc-from-object", workspaceID: nil),
+        ])
+    }
+
+    @Test
+    func fetchFallsBackFromStale401AuthJSONToMagpieProvidersKey() async throws {
+        let root = try store(authJSON: #"{"opencode-go":{"type":"api","key":"sk-stale-auth"}}"#)
+        let magpieURL = root.appendingPathComponent("providers.json")
+        try Data(#"[{"id":"opencode-go","key":"oc-magpie-live"}]"#.utf8).write(to: magpieURL)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let okBody = Data("""
+        {"usage":{"rolling":{"status":"ok","percent":15,"resetsAt":"2026-12-17T11:24:50Z"},"weekly":{"status":"ok","percent":4,"resetsAt":"2026-12-21T00:00:00Z"},"monthly":{"status":"rate-limited","percent":100,"resetsAt":"2026-12-18T09:15:33Z"}}}
+        """.utf8)
+        actor CallRecorder {
+            var tokens: [String] = []
+            func record(_ token: String) { tokens.append(token) }
+        }
+        let recorder = CallRecorder()
+
+        let snapshot = try await OpenCodeGoUsageAPI.fetch(
+            now: Self.now,
+            dataHome: root,
+            magpieProvidersURL: magpieURL
+        ) { credential in
+            await recorder.record(credential.token)
+            if credential.token == "sk-stale-auth" {
+                return (Data(#"{"error":"unauthorized"}"#.utf8), 401)
+            }
+            if credential.token == "oc-magpie-live" {
+                return (okBody, 200)
+            }
+            return (Data(), 500)
+        }
+
+        let tokens = await recorder.tokens
+        #expect(tokens == ["sk-stale-auth", "oc-magpie-live"])
+        #expect(snapshot.status == .ok)
+        #expect(snapshot.meters.map(\.id) == ["rolling", "weekly", "monthly"])
+        #expect(snapshot.meters[0].window.utilization == 15)
+        #expect(snapshot.meters[2].window.utilization == 100)
+    }
+
+    @Test
+    func fetchFallsBackToMagpieWhenNativeStoreIsMissingOrExpiredAndPreservesErrorsWithoutMagpie() async throws {
+        let nowMs = Self.now.timeIntervalSince1970 * 1000
+        let emptyRoot = try temporaryDirectory()
+        let expiredRoot = try store(table: [("opencode", accountLogin(expiresMs: nowMs - 1_000), 1)])
+        let magpieURL = emptyRoot.appendingPathComponent("providers.json")
+        try Data(#"[{"id":"opencode-go","key":"oc-magpie-only"}]"#.utf8).write(to: magpieURL)
+        defer {
+            try? FileManager.default.removeItem(at: emptyRoot)
+            try? FileManager.default.removeItem(at: expiredRoot)
+        }
+
+        let okBody = Data(#"{"usage":{"rolling":{"status":"ok","percent":7,"resetsAt":"2026-12-17T11:24:50Z"}}}"#.utf8)
+        let fromExpired = try await OpenCodeGoUsageAPI.fetch(
+            now: Self.now,
+            dataHome: expiredRoot,
+            magpieProvidersURL: magpieURL
+        ) { credential in
+            #expect(credential.token == "oc-magpie-only")
+            return (okBody, 200)
+        }
+        #expect(fromExpired.status == .ok)
+        #expect(fromExpired.meters.first?.window.utilization == 7)
+
+        do {
+            _ = try await OpenCodeGoUsageAPI.fetch(
+                now: Self.now,
+                dataHome: emptyRoot,
+                magpieProvidersURL: emptyRoot.appendingPathComponent("missing.json")
+            ) { _ in (Data(), 200) }
+            Issue.record("expected notLoggedIn")
+        } catch OpenCodeGoUsageAPI.FetchError.notLoggedIn {}
+
+        do {
+            _ = try await OpenCodeGoUsageAPI.fetch(
+                now: Self.now,
+                dataHome: expiredRoot,
+                magpieProvidersURL: emptyRoot.appendingPathComponent("missing.json")
+            ) { _ in (Data(), 200) }
+            Issue.record("expected signInExpired")
+        } catch OpenCodeGoUsageAPI.FetchError.signInExpired {}
+
+        do {
+            _ = try await OpenCodeGoUsageAPI.fetch(
+                now: Self.now,
+                dataHome: emptyRoot,
+                magpieProvidersURL: magpieURL
+            ) { _ in (Data(), 403) }
+            Issue.record("expected notSubscribed")
+        } catch OpenCodeGoUsageAPI.FetchError.notSubscribed {}
+
+        do {
+            _ = try await OpenCodeGoUsageAPI.fetch(
+                now: Self.now,
+                dataHome: emptyRoot,
+                magpieProvidersURL: magpieURL
+            ) { _ in (Data(), 401) }
+            Issue.record("expected unauthorized")
+        } catch OpenCodeGoUsageAPI.FetchError.unauthorized {}
+    }
 }
